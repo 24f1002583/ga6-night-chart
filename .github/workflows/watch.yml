@@ -1,0 +1,52 @@
+name: ga6-watch
+
+on:
+  schedule:
+    - cron: "17 */4 * * *"      # a new run every 4 hours; each run lasts ~5h40m, so one is always active or queued
+  workflow_dispatch:
+    inputs:
+      run_seconds:
+        description: "How long to poll (seconds). Use 120 for a quick test."
+        default: "20400"
+
+permissions:
+  contents: write                # lets the run publish report.json to THIS repo with the built-in token
+
+concurrency:
+  group: ga6-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-cloud.txt
+      - name: Watch GA6
+        run: python ga6_cloud.py
+        env:
+          GA6_URL: ${{ secrets.GA6_URL }}
+          AIPIPE_TOKEN: ${{ secrets.AIPIPE_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_BOT_CHAT_ID: ${{ secrets.TG_BOT_CHAT_ID }}
+          AI_MODEL: gpt-4.1-mini
+          MAX_LLM_CALLS_PER_DAY: "60"      # per run: hard stop on AI calls (a run lasts under 6 hours)
+          GA6_MAX_ATTEMPTS: "3"
+          GA6_MAX_ATTEMPTS_PER_DAY: "6"
+          RUN_SECONDS: ${{ github.event.inputs.run_seconds || '20400' }}
+      - name: Save debug files (redacted)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ga6-debug
+          path: |
+            workspace/
+            logs/
+          retention-days: 3
+          if-no-files-found: ignore
