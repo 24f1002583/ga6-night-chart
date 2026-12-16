@@ -7,7 +7,7 @@ This report was produced in mode: ai-assisted (data source: model).
 The sign-in link is provided through an environment secret and is not part of this repository.
 
 AI-assisted notes:
-Extracted the data from the embedded JSON object in the page script tag in fetch_1.txt. Parsed the JSON to get the points array, then extracted the 'label' as date code and 'bucket' as the exact whole-dollar revenue value for each date code D01 to D12. Assignment ID was found in the page.html and confirmed in the fetched content.
+Extracted assignment ID and values from the embedded JSON data in the page.html script tag. Parsed the JSON object assigned to const {type,points} and extracted the 'label' as date code and 'bucket' as whole-dollar integer values.
 
 ----- ga6_extract.py -----
 """Deterministic chart-data extraction for GA6 'The chart without a CSV'.  No model, no network, no secrets.
