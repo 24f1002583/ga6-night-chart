@@ -97,9 +97,11 @@ def check_github(c):
     d = json.loads(text)
     if d.get("private"):
         return "GitHub repo is PRIVATE. It must be public for grading."
-    perms = d.get("permissions")
-    if perms is not None and not perms.get("push"):
-        return "The token can only READ this repo. Edit the token: Contents -> Read and write."
+    # Real write test that changes nothing visible: an unreferenced blob (needs write access, never shows in the repo)
+    code, text = gh(c, "POST", f"/repos/{c['repo']}/git/blobs", {"content": "ga6 write check", "encoding": "utf-8"})
+    if code not in (200, 201):
+        return (f"The token CANNOT WRITE to this repo (HTTP {code}). On GitHub: Settings > Actions > General > "
+                "Workflow permissions > Read and write (for a personal token: Contents > Read and write).")
     return ""
 
 
