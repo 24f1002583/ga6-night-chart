@@ -97,11 +97,9 @@ def check_github(c):
     d = json.loads(text)
     if d.get("private"):
         return "GitHub repo is PRIVATE. It must be public for grading."
-    # Real write test that changes nothing visible: an unreferenced blob (needs write access, never shows in the repo)
-    code, text = gh(c, "POST", f"/repos/{c['repo']}/git/blobs", {"content": "ga6 write check", "encoding": "utf-8"})
-    if code not in (200, 201):
-        return (f"The token CANNOT WRITE to this repo (HTTP {code}). On GitHub: Settings > Actions > General > "
-                "Workflow permissions > Read and write (for a personal token: Contents > Read and write).")
+    perms = d.get("permissions")
+    if perms is not None and not perms.get("push"):
+        return "The token can only READ this repo. Edit the token: Contents -> Read and write."
     return ""
 
 
@@ -211,6 +209,15 @@ def launch_browser(pw):
     raise RuntimeError(f"no browser could start: {last}")
 
 
+def goto_tolerant(page, url, timeout_ms):
+    """Open a page. A page that keeps polling never goes 'network idle', so wait for 'load', then idle for a few seconds only."""
+    page.goto(url, wait_until="load", timeout=timeout_ms)
+    try:
+        page.wait_for_load_state("networkidle", timeout=8000)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def deterministic(c, task_dir):
     """Stage 1, no AI: load the chart, dump what the page knows, parse it. Returns (parsed, screenshot_bytes)."""
     from playwright.sync_api import sync_playwright   # noqa: PLC0415
@@ -221,7 +228,7 @@ def deterministic(c, task_dir):
         try:
             page = br.new_page(viewport={"width": 1400, "height": 900})
             responses = ex.attach_listener(page, c["base"])
-            page.goto(auth_url(c, "/questionData"), wait_until="networkidle", timeout=60_000)
+            goto_tolerant(page, auth_url(c, "/questionData"), 45_000)
             page.wait_for_timeout(2000)
             dump = ex.collect(page, responses)
             try:
@@ -278,7 +285,7 @@ class Browser:
         p = self.page
         if name == "browser_open":
             self.net.clear()
-            p.goto(auth_url(self.c, a.get("url") or "/questionData"), wait_until="networkidle", timeout=30000)
+            goto_tolerant(p, auth_url(self.c, a.get("url") or "/questionData"), 30000)
             p.wait_for_timeout(1500)
             (task_dir / "rendered.html").write_text(scrub(p.content()), encoding="utf-8")
             (task_dir / "network.json").write_text(json.dumps(self.net, indent=1), encoding="utf-8")
@@ -326,7 +333,10 @@ If a previous attempt got a partial score, re-check the dates that could be wron
 A rule-based extractor already ran first. Its partial result and notes are in the first message (and parsed.json,
 chart_dump.json, screenshot.png in the working folder): use them, verify them, complete the missing dates, and trust
 exact data found in the page over anything you read from the screenshot. A screenshot may be attached to the first
-message only."""
+message only.
+BEWARE OF DECOYS: fields such as "bucket" are coarse chart positions, NOT revenue. The exact revenue may be drawn as
+digits inside a small image (data: URI) shown for each point. Never derive values from bucket numbers, pixel heights or
+axis ticks. If you cannot read the exact digits, call give_up instead of submitting a guess."""
 
 TOOLS = [
     {"type": "function", "function": {"name": "ga6_get", "description": "GET a page/endpoint on the exam site (path or URL; auth is added). Full body saved to fetch_N.txt in the working folder.",
@@ -381,13 +391,28 @@ def prepare_page(c, task_dir):
     return "\n".join(notes), scrub(html)
 
 
-def solve_once(c, hint=""):
-    import ai_engine   # same AI Pipe client + call cap as the P2 agent  # noqa: PLC0415
+DETERMINISTIC_MODES = ("embedded-bitmap", "rule-based")
+
+
+def solve_once(c, hint="", prev_mode=""):
     task_dir = WORK / ("ga6-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
     task_dir.mkdir(parents=True, exist_ok=True)
+    if hint and prev_mode in DETERMINISTIC_MODES and os.getenv("GA6_AI_ON_RETRY") != "1":
+        return {"ok": False, "final": True, "why": "the no-AI answer was already scored; the AI is not used for retries "
+                "(set GA6_AI_ON_RETRY=1 to allow it)"}
     notes, html = prepare_page(c, task_dir)
-    shot, partial, det_note = None, None, ""
+    shot, partial, det_note, emb = None, None, "", None
     if not hint and os.getenv("GA6_SKIP_DETERMINISTIC") != "1":          # retries after a wrong score go to the AI stage
+        try:                                                              # stage 0: data embedded in the page, no browser, no AI
+            emb = ex.parse_embedded(html)
+            (task_dir / "embedded.json").write_text(scrub(json.dumps(emb)), encoding="utf-8")
+            trail("GA6 PARSE", f"embedded: values={len(emb['values'])} complete={emb['complete']} "
+                  f"confident={emb['confident']} notes={emb['notes']}")
+            if ex.is_good(emb):
+                return {"ok": True, "assignment": emb["assignment"], "values": emb["values"],
+                        "mode": "embedded-bitmap", "source": emb["source"], "extract_txt": ""}
+        except Exception as e:  # noqa: BLE001
+            trail("GA6 PARSE", f"embedded stage failed: {type(e).__name__}: {str(e)[:200]}")
         try:
             partial, shot = deterministic(c, task_dir)
             trail("GA6 PARSE", f"source={partial['source']} values={len(partial['values'])} complete={partial['complete']} "
@@ -398,7 +423,12 @@ def solve_once(c, hint=""):
         except Exception as e:  # noqa: BLE001
             det_note = f"rule-based stage failed: {type(e).__name__}: {str(e)[:200]}"
             trail("GA6 PARSE", det_note)
-    first = (f"Chart page downloaded.\n{notes}\n\nFirst 3500 chars of page.html:\n{html[:3500]}\n{hint}")
+    import ai_engine   # same AI Pipe client + call cap as the P2 agent; imported late so the no-AI stages never depend on it  # noqa: PLC0415
+    short = re.sub(r"data:image/[a-z+]+;base64,[A-Za-z0-9+/=]+", "data:image/...(png omitted)", html)[:3500]
+    first = (f"Chart page downloaded.\n{notes}\n\nFirst 3500 chars of page.html (image data omitted):\n{short}\n{hint}")
+    if emb:
+        first += "\n\nEMBEDDED-DATA READER (could not finish): " + json.dumps({k: emb[k] for k in ("values", "assignment", "notes")})[:1500]
+    decoys = ex.decoy_values(html)
     if partial:
         first += ("\n\nRULE-BASED EXTRACTOR RESULT (incomplete or uncertain, verify it): "
                   + json.dumps({k: partial[k] for k in ("assignment", "values", "expected", "complete", "confident", "source", "notes")})[:3500])
@@ -433,6 +463,11 @@ def solve_once(c, hint=""):
                     return {"ok": False, "why": "model gave up: " + str(a.get("reason", ""))[:300]}
                 if name == "submit_extraction":
                     result, err = validate(a)
+                    if result and decoys:
+                        same = sum(1 for k, v in result["values"].items() if decoys.get(k) == v)
+                        if same >= max(3, len(result["values"]) // 2):
+                            result, err = None, ("these values equal the chart's coarse 'bucket' numbers, which are a decoy. "
+                                                 "The exact revenue is the digits inside each point's image.")
                     if result:
                         return {"ok": True, "mode": "ai-assisted", "source": "model", **result}
                     out = "REJECTED: " + err
@@ -469,6 +504,8 @@ def build_extract(res):
             "headless Chromium (Playwright), dumps the chart-library data, SVG/DOM data, tables, tooltips and JSON responses,\n"
             "and parses them with the code below (no AI), requiring every date code to be present and the numbers to agree\n"
             "across sources. Only if that fails does it ask an AI model, given the same dump plus a screenshot.\n"
+            "If the page embeds its points as JSON with a tiny PNG of the exact revenue digits per point (a 'bucket' field is only a coarse\n"
+            "decoy), the extractor decodes the PNGs with a 5x7 bitmap digit reader and cross-checks every value against its bucket.\n"
             f"This report was produced in mode: {res.get('mode')} (data source: {res.get('source')}).\n"
             "The sign-in link is provided through an environment secret and is not part of this repository.\n")
     ai = (res.get("extract_txt") or "").strip()
@@ -476,18 +513,29 @@ def build_extract(res):
 
 
 def publish_and_submit(c, res, attempt):
-    readme = (f"# GA6: The chart without a CSV\n\nAssignment: `{res['assignment']}`\n\n"
-              "`report.json` holds the exact revenue values extracted from the interactive chart by an automated agent.\n"
-              "`extract.txt` explains how, and contains the extraction code.\n\n"
-              f"Generated {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M:%S} UTC (attempt {attempt}, "
-              f"mode: {res.get('mode')}).\n")
-    report = json.dumps({"assignment": res["assignment"], "values": res["values"]}, indent=2)
-    link = publish(c, {"README.md": readme, "extract.txt": build_extract(res), "report.json": report + "\n"})
+    def files(r):
+        readme = (f"# GA6: The chart without a CSV\n\nAssignment: `{r['assignment']}`\n\n"
+                  "`report.json` holds the exact revenue values extracted from the interactive chart by an automated agent.\n"
+                  "`extract.txt` explains how, and contains the extraction code.\n\n"
+                  f"Generated {datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M:%S} UTC (attempt {attempt}, "
+                  f"mode: {r.get('mode')}).\n")
+        report = json.dumps({"assignment": r["assignment"], "values": r["values"]}, indent=2)
+        return {"README.md": readme, "extract.txt": build_extract(r), "report.json": report + "\n"}
+    try:
+        link = publish(c, files(res))
+    except RuntimeError as e:
+        if "refusing to publish" in str(e) and res.get("extract_txt"):     # the model's notes tripped the secret filter: publish without them
+            link = publish(c, files({**res, "extract_txt": ""}))
+        else:
+            raise
     code, text = submit_retry(c, link)
     return link, code, text
 
 
 # ---------------- the watcher loop ----------------
+MAX_RESUBMITS = int(os.getenv("GA6_MAX_RESUBMITS", "20"))
+
+
 async def ga6_loop(notify, state, on_poll=None):
     c = cfg()
     if not c:
@@ -498,22 +546,26 @@ async def ga6_loop(notify, state, on_poll=None):
         problem = f"GitHub check error: {e}"
     await notify("GA6 watcher started (polling every %ds). %s" % (POLL_SECS, problem or "GitHub repo OK."))
     attempts, fails, beat = {}, 0, time.time()
-    day_count = {}
+    day_count, announced, sampled = {}, set(), False
     while True:
         try:
             st = await asyncio.to_thread(get_status, c)
             fails = 0
+            if on_poll and not sampled:
+                sampled = True
+                on_poll("status sample: " + json.dumps(st)[:400])          # shows the real field names/values once per run
             score = float(st.get("score") or 0)
             state["done"] = score >= 1
             if on_poll:
                 on_poll(f"status: {'OPEN' if st.get('active') else 'closed'}, best score {score}")
             state["ga6"] = f"active={st.get('active')} score={score} checked {time.strftime('%H:%M:%S')}"
-            if time.time() - beat > 6 * 3600:
+            if time.time() - beat > 3 * 3600:
                 beat = time.time()
                 await notify("GA6 watcher alive. " + state["ga6"])
             if st.get("active") and score < 1:
                 key = str(st.get("deadline"))
-                if attempts.get(key, 0) == 0:
+                if key not in announced:
+                    announced.add(key)
                     await notify(f"📈 GA6 chart is OPEN (deadline {st.get('deadline')}). " +
                                  ("Paused, doing nothing." if state.get("paused") else "Working on it."))
                 today = datetime.date.today().isoformat()
@@ -523,13 +575,19 @@ async def ga6_loop(notify, state, on_poll=None):
                 if not state.get("paused") and attempts.get(key, 0) < MAX_ATTEMPTS:
                     attempts[key] = attempts.get(key, 0) + 1
                     day_count[today] = day_count.get(today, 0) + 1
-                    if await run_attempt(c, notify, attempts[key], st):
-                        attempts[key] = MAX_ATTEMPTS                 # the grader said every value is exact: stop
+                    r = await run_attempt(c, notify, attempts[key], st)
+                    if r is True:                                    # the grader said every value is exact: stop
+                        attempts[key] = MAX_ATTEMPTS
                         state["done"] = True
+                    elif r == "resubmit":                            # the exam server failed, not our answer: no attempt used up
+                        attempts[key] -= 1
+                        day_count[today] -= 1
+                    elif r == "stop":
+                        attempts[key] = MAX_ATTEMPTS
             await asyncio.sleep(POLL_SECS)
         except PermissionError as e:
             if fails == 0:
-                await notify(f"⚠️ GA6: {e}. Open GA6 in your browser and copy a fresh link into GA6_URL in .env.")
+                await notify(f"⚠️ GA6: {e}. Open GA6 in your browser and copy a fresh link into the GA6_URL secret.")
             fails += 1
             await asyncio.sleep(120)
         except Exception as e:  # noqa: BLE001
@@ -544,9 +602,9 @@ async def ga6_loop(notify, state, on_poll=None):
 _prev = {}
 
 
-def _solve_safe(c, hint):
+def _solve_safe(c, hint, prev_mode=""):
     try:
-        return solve_once(c, hint)
+        return solve_once(c, hint, prev_mode)
     except StopIteration:                    # never let this type escape a worker thread
         raise RuntimeError("internal error (StopIteration)") from None
 
@@ -557,20 +615,37 @@ def _perfect(text):
 
 
 async def run_attempt(c, notify, n, st):
-    hint = ""
-    if n == 1:
+    """Returns True (full mark), False (a normal try that did not get full mark), "resubmit" (the server failed, answer
+    kept) or "stop" (nothing more worth trying in this window)."""
+    key = str(st.get("deadline"))
+    if _prev.get("key") != key:                                      # a new window starts from scratch
         _prev.clear()
-    if _prev.get("feedback"):
-        hint = f"\nPREVIOUS ATTEMPT RESULT: {_prev['feedback']}\nPrevious values: {json.dumps(_prev.get('values'))[:1500]}"
+        _prev["key"] = key
     try:
-        res = await asyncio.wait_for(asyncio.to_thread(_solve_safe, c, hint), 900)
+        if _prev.get("unsent") and _prev.get("link"):                # published earlier, but the exam server did not accept it
+            _prev["resubmits"] = _prev.get("resubmits", 0) + 1
+            code, text = await asyncio.to_thread(submit_retry, c, _prev["link"])
+            if code != 200:
+                if _prev["resubmits"] in (1, 5, 10) or _prev["resubmits"] >= MAX_RESUBMITS:
+                    await notify(f"GA6 resubmit #{_prev['resubmits']} still failing: HTTP {code} {text[:200]}")
+                return "stop" if _prev["resubmits"] >= MAX_RESUBMITS else "resubmit"
+            _prev.update(unsent=False, feedback=text[:300])
+            await notify(f"GA6 resubmit accepted: {text[:300]}")
+            return _perfect(text)
+        hint = ""
+        if _prev.get("feedback"):
+            hint = f"\nPREVIOUS ATTEMPT RESULT: {_prev['feedback']}\nPrevious values: {json.dumps(_prev.get('values'))[:1500]}"
+        res = await asyncio.wait_for(asyncio.to_thread(_solve_safe, c, hint, _prev.get("mode", "")), 900)
         if not res["ok"]:
             await notify(f"GA6 attempt {n}: no answer. {res['why']}")
-            return False
+            return "stop" if res.get("final") else False
         link, code, text = await asyncio.to_thread(publish_and_submit, c, res, n)
-        _prev.update(feedback=text[:300], values=res["values"])
+        _prev.update(mode=res.get("mode"), link=link, values=res["values"], unsent=(code != 200),
+                     feedback=text[:300] if code == 200 else "")
         await notify(f"GA6 attempt {n} ({res.get('mode')}): published {len(res['values'])} values.\n{link}\nSubmit HTTP {code}: {text[:300]}")
-        return code == 200 and _perfect(text)
+        if code != 200:
+            return "resubmit"                                        # keep the link, try the same submit again later
+        return _perfect(text)
     except Exception as e:  # noqa: BLE001
         trail("GA6 ERROR", repr(e))
         await notify(f"GA6 attempt {n} failed: {type(e).__name__}: {str(e)[:300]}")
