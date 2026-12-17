@@ -57,7 +57,7 @@ def secret_values():
 
 _SECRETISH = re.compile(
     r"quizSign=[A-Za-z0-9.%+/=_-]{12,}|v2\.\d{8,}\.[A-Za-z0-9+/=%_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{20,}|x-access-token:[A-Za-z0-9_]{12,}")
+    r"|github_pat_[A-Za-z0-9_]{20,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{20,}|x-access-token:[A-Za-z0-9_]{12,}")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9-]+\.[A-Za-z0-9.-]*[A-Za-z]")
 
 
