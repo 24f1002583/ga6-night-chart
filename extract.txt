@@ -3,11 +3,10 @@ It runs on GitHub Actions and polls the status endpoint every 30 s. When a chart
 headless Chromium (Playwright), dumps the chart-library data, SVG/DOM data, tables, tooltips and JSON responses,
 and parses them with the code below (no AI), requiring every date code to be present and the numbers to agree
 across sources. Only if that fails does it ask an AI model, given the same dump plus a screenshot.
-This report was produced in mode: ai-assisted (data source: model).
+If the page embeds its points as JSON with a tiny PNG of the exact revenue digits per point (a 'bucket' field is only a coarse
+decoy), the extractor decodes the PNGs with a 5x7 bitmap digit reader and cross-checks every value against its bucket.
+This report was produced in mode: embedded-bitmap (data source: embedded-bitmap).
 The sign-in link is provided through an environment secret and is not part of this repository.
-
-AI-assisted notes:
-Extracted assignment ID and values from embedded JSON in page.html script tag: searched for 'const {type,points}=' and parsed JSON points array for label and bucket values.
 
 ----- ga6_extract.py -----
 """Deterministic chart-data extraction for GA6 'The chart without a CSV'.  No model, no network, no secrets.
@@ -22,7 +21,8 @@ import re
 import time
 
 GEOMETRY = {"x", "y", "cx", "cy", "r", "width", "height", "x1", "x2", "y1", "y2", "dx", "dy", "rx", "ry",
-            "tag", "class", "id", "transform", "opacity", "stroke-width", "font-size", "index", "idx", "i"}
+            "tag", "class", "id", "transform", "opacity", "stroke-width", "font-size", "index", "idx", "i",
+            "bucket", "bin", "approx", "rounded"}
 REV_HINT = re.compile(r"rev|sales|amount|total|usd|dollar|income|value", re.I)
 
 # ------------------------------------------------------------------ browser side
@@ -332,17 +332,27 @@ def _contiguous(values):
     return len(ns) >= 3 and ns == list(range(ns[0], ns[0] + len(ns)))
 
 
+def _idlike(v):
+    """An assignment id has 6-64 safe characters and at least one digit (so 'Daily' or 'line' never qualify)."""
+    return isinstance(v, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,63}", v)) and bool(re.search(r"\d", v))
+
+
+_ID_TEXT = [re.compile(r"(?:assignment|chart)\s*(?:id|code)\s*[:#=]?\s*([A-Za-z0-9][A-Za-z0-9_.-]{5,63})", re.I),
+            re.compile(r"assignment\s*[:#=]\s*([A-Za-z0-9][A-Za-z0-9_.-]{5,63})", re.I)]
+
+
 def find_assignment(objs, texts):
     for root in objs:
         for o in walk(root):
             if isinstance(o, dict):
                 for k, v in o.items():
-                    if re.fullmatch(r"(assignment|chart)(_?id)?", str(k), re.I) and isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{2,60}", v):
+                    if re.fullmatch(r"assignment(_?id)?|chart_?id", str(k), re.I) and _idlike(v):
                         return v
     for t in texts:
-        m = re.search(r"(?:assignment|chart)\s*(?:id|code)?\s*[:#=]\s*([A-Za-z0-9][A-Za-z0-9_.-]{2,60})", t, re.I)
-        if m:
-            return m.group(1)
+        for rx in _ID_TEXT:
+            for m in rx.finditer(t):
+                if _idlike(m.group(1)):
+                    return m.group(1)
     return None
 
 
@@ -394,3 +404,174 @@ def parse(dump):
 
 def is_good(parsed):
     return bool(parsed["values"] and parsed["assignment"] and parsed["complete"] and parsed["confident"])
+
+
+# ------------------------------------------------------------------ embedded data + bitmap digits (no browser, no AI)
+# Some chart pages ship their points as JSON inside a <script>: {"label": "D01", "bucket": 17, "image": "data:image/png;..."}.
+# "bucket" is only a coarse position (a decoy). The exact revenue is drawn as digits inside the tiny PNG, in a 5x7 pixel font.
+FONT_5X7 = {
+    "0": ".###./#...#/#..##/#.#.#/##..#/#...#/.###.",
+    "1": "..#../.##../..#../..#../..#../..#../.###.",
+    "2": ".###./#...#/....#/...#./..#../.#.../#####",
+    "3": "####./....#/....#/.###./....#/....#/####.",
+    "4": "...#./..##./.#.#./#..#./#####/...#./...#.",
+    "5": "#####/#..../#..../####./....#/....#/####.",
+    "6": ".###./#..../#..../####./#...#/#...#/.###.",
+    "7": "#####/....#/...#./..#../.#.../.#.../.#...",
+    "8": ".###./#...#/#...#/.###./#...#/#...#/.###.",
+    "9": ".###./#...#/#...#/.####/....#/....#/.###.",
+}
+_LABEL = re.compile(r"^[A-Z]{1,2}\d{1,3}$")
+
+
+def _crop(rows):
+    cols = [c for c in range(5) if any(r[c] == "#" for r in rows)]
+    return tuple("".join(r[c] for c in range(cols[0], cols[-1] + 1)) for r in rows)
+
+
+GLYPHS = {d: _crop(r.split("/")) for d, r in FONT_5X7.items()}
+
+
+def read_digits(img):
+    """Read a row of 5x7-font digits from a PIL image at any whole or fractional scale.
+    Returns (text, worst_distance): distance = number of wrong cells in the least certain digit (0 = exact).
+    Raises ValueError when a glyph is not clearly one of the ten digits."""
+    g = img.convert("L")
+    w, h = g.size
+    if w * h > 400_000:
+        raise ValueError("image too large")
+    px = g.load()
+    dark = sum(1 for y in range(h) for x in range(w) if px[x, y] < 128)
+    ink = (lambda x, y: px[x, y] < 128) if dark * 2 < w * h else (lambda x, y: px[x, y] >= 128)   # ink = minority colour
+    rows = [y for y in range(h) if any(ink(x, y) for x in range(w))]
+    if not rows:
+        raise ValueError("blank image")
+    r0, r1 = rows[0], rows[-1]
+    cell = (r1 - r0 + 1) / 7.0
+    if cell < 1:
+        raise ValueError("glyphs too small")
+    cols = [any(ink(x, y) for y in range(r0, r1 + 1)) for x in range(w)]
+    runs, s = [], None
+    for x, c in enumerate(cols + [False]):
+        if c and s is None:
+            s = x
+        if not c and s is not None:
+            runs.append((s, x - 1))
+            s = None
+    out, worst = "", 0
+    for x0, x1 in runs:
+        wc = max(1, int(round((x1 - x0 + 1) / cell)))
+        grid = []
+        for cy in range(7):
+            line = ""
+            for cx in range(wc):
+                xa, xb = int(round(x0 + cx * cell)), int(round(x0 + (cx + 1) * cell))
+                ya, yb = int(round(r0 + cy * cell)), int(round(r0 + (cy + 1) * cell))
+                n = m = 0
+                for yy in range(ya, max(yb, ya + 1)):
+                    for xx in range(xa, max(xb, xa + 1)):
+                        if 0 <= xx < w and 0 <= yy < h:
+                            n += 1
+                            m += 1 if ink(xx, yy) else 0
+                line += "#" if n and m * 2 > n else "."
+            grid.append(line)
+        scored = sorted((sum(a != b for ra, rb in zip(grid, t) for a, b in zip(ra, rb)), d)
+                        for d, t in GLYPHS.items() if len(t[0]) == wc)
+        if not scored or scored[0][0] > 2 or (len(scored) > 1 and scored[1][0] - scored[0][0] < 2):
+            raise ValueError("unreadable glyph")
+        out += scored[0][1]
+        worst = max(worst, scored[0][0])
+    if not out:
+        raise ValueError("no digits")
+    return out, worst
+
+
+def _img_from_uri(uri):
+    import base64
+    import io
+    from PIL import Image   # noqa: PLC0415
+    return Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[1])))
+
+
+def find_points(html):
+    """The chart's embedded JSON object (has a "points" list of {"label": ...}) from the page's <script> text, or None."""
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"<script[^>]*>(.*?)</script>", html or "", re.S | re.I):
+        body = m.group(1)
+        for k, e in enumerate(re.finditer(r"=\s*\{", body)):
+            if k > 60:
+                break
+            try:
+                obj, _ = dec.raw_decode(body[e.end() - 1:])
+            except ValueError:
+                continue
+            pts = obj.get("points") if isinstance(obj, dict) else None
+            if isinstance(pts, list) and pts and all(isinstance(p, dict) and "label" in p for p in pts):
+                return obj
+    return None
+
+
+def decoy_values(html):
+    """label -> coarse 'bucket' number, so a model's answer that merely copies these can be rejected."""
+    out = {}
+    for p in (find_points(html) or {}).get("points", []):
+        b = num(p.get("bucket"))
+        if b is not None:
+            out[str(p.get("label", "")).strip()] = int(b)
+    return out
+
+
+def _fail(note):
+    return {"values": {}, "assignment": None, "expected": [], "complete": False, "confident": False,
+            "source": "embedded-bitmap", "notes": [note], "code_pattern": ""}
+
+
+def parse_embedded(html):
+    obj = find_points(html)
+    if not obj:
+        return _fail("no embedded chart data found in the page")
+    try:
+        import PIL  # noqa: F401, PLC0415
+    except ImportError:
+        return _fail("Pillow is not installed, so the digit images cannot be read")
+    pts, values, bad, worst, notes = obj["points"], {}, [], 0, []
+    for p in pts:
+        label, v = str(p.get("label", "")).strip(), None
+        try:
+            img = p.get("image")
+            if isinstance(img, str) and img.startswith("data:image"):
+                text, dist = read_digits(_img_from_uri(img))
+                v, worst = int(text), max(worst, dist)
+            else:                                            # a variant that carries the exact number directly
+                v = next((num(p[k]) for k in ("revenue", "value", "amount", "usd", "exact") if num(p.get(k)) is not None), None)
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"{label}: {str(e)[:60]}")
+        if v is None:
+            bad.append(label)
+        else:
+            values[label] = int(round(v))
+    if bad:
+        notes.append(f"{len(bad)} of {len(pts)} points could not be read: {', '.join(bad[:6])}")
+    buckets = {str(p.get("label", "")).strip(): num(p.get("bucket")) for p in pts}
+    pairs = [(values[k], b) for k, b in buckets.items() if k in values and b is not None]
+    checked, mism = False, []
+    if len(pairs) >= 3 and sum(b for _, b in pairs) > 0:
+        ratios = sorted(v / b for v, b in pairs if b > 0)
+        step = ratios[len(ratios) // 2] if ratios else 0
+        mism = [k for k, b in buckets.items() if k in values and b is not None and step > 0
+                and abs(values[k] / step - b) > 0.6 + 0.02 * b]
+        checked = True
+        if mism:
+            notes.append(f"{len(mism)} digit readings disagree with the coarse bucket (e.g. {mism[0]})")
+    if not checked:
+        notes.append("no bucket cross-check available")
+    complete = bool(values) and not bad and len(values) == len(pts) and all(_LABEL.match(k) for k in values) and _contiguous(values)
+    if values and not complete:
+        notes.append("incomplete or oddly numbered dates")
+    text = re.sub(r"<[^>]+>", " ", html)
+    assignment = next((m.group(1) for rx in _ID_TEXT for m in rx.finditer(text) if _idlike(m.group(1))), None)
+    if not assignment:
+        notes.append("assignment id not found")
+    return {"values": values, "assignment": assignment, "expected": [str(p.get("label", "")).strip() for p in pts],
+            "complete": complete, "confident": bool(values) and not bad and not mism and (checked or worst == 0),
+            "source": "embedded-bitmap", "notes": notes, "code_pattern": _LABEL.pattern, "type": obj.get("type")}
