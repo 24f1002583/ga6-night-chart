@@ -4,3 +4,4 @@ requests
 playwright
 pandas
 numpy
+pillow
